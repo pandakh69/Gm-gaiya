@@ -12,11 +12,11 @@ const path = require('path');
 const { exec } = require('child_process');
 
 const PHONE_NUMBER = process.env.PHONE_NUMBER || "94764802314";
-// 🔧 FIX: owner number eka digits ONLY karala store karanna — group participant compare karanna (+94 form awoth match wenna)
+// 🔧 FIX: digits only — group participant (+94 form) compare karanna match wenna
 const OWNER_NUMBER = PHONE_NUMBER.replace(/[^0-9]/g, '');
 const SETTINGS_FILE = path.join(__dirname, 'settings.json');
 
-// 🔧 FIX: kisi error ekakin bot process eka crash wenna denne na — 24/7 run wenna
+// 🔧 FIX: kisi error ekakin process eka crash wenne na — bot 24/7 run wenna
 process.on('uncaughtException', (err) => {
     console.error('⚠️ Uncaught Exception (ignored):', err?.message || err);
 });
@@ -24,10 +24,18 @@ process.on('unhandledRejection', (err) => {
     console.error('⚠️ Unhandled Rejection (ignored):', err?.message || err);
 });
 
-// 🔧 FIX: connection state tracking — watchdog walata use karanna
+// 🔧 FIX: connection state — watchdog walata use karanna
 let currentSock = null;
 let isConnected = false;
 let isConnecting = false;
+
+// 🔧 FIX: serial message queue — eka message eke delay ekak anith messages block wenne na, order eka maintain wenna
+let msgQueue = Promise.resolve();
+function enqueueMessage(fn) {
+    msgQueue = msgQueue.then(fn).catch((e) => {
+        console.error("Queued Message Error:", e?.message || e);
+    });
+}
 
 // InMemoryStore Safe Handling
 let store;
@@ -84,9 +92,8 @@ const userState = new Map();
 
 let pairingRequested = false;
 let hasSentConnectedMsg = false;
-let botStartTime = Math.floor(Date.now() / 1000) - 15;
 
-// 🔧 FIX: Pairing code eka retry karana helper — kisiwath server/VPS ekakata hari
+// 🔧 FIX: Pairing code retry helper — kisiwath server/VPS ekakata hari
 async function requestPairingWithRetry(sock, number, attempts = 3) {
     let lastError;
     for (let i = 1; i <= attempts; i++) {
@@ -102,7 +109,7 @@ async function requestPairingWithRetry(sock, number, attempts = 3) {
 }
 
 async function connectToWhatsApp() {
-    // 🔧 FIX: duplicate connections block karanna — bot eka eka thaniyen run wenna
+    // 🔧 FIX: duplicate connections block karanna
     if (isConnecting || isConnected) return;
     isConnecting = true;
 
@@ -135,7 +142,7 @@ async function connectToWhatsApp() {
             }
         });
 
-        currentSock = sock; // 🔧 FIX: watchdog/presence walata use karanna
+        currentSock = sock;
 
         if (store) store.bind(sock.ev);
 
@@ -144,9 +151,9 @@ async function connectToWhatsApp() {
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect } = update;
 
-            // 🔧 FIX: PAIRING CODE — eka witharak, ALUTH code ekak witharak print wenne (arrow walin na)
+            // 🔧 FIX: PAIRING CODE — eka witharak, ALUTH code ekak witharak (arrow walin na)
             if (!sock.authState.creds.registered && !pairingRequested) {
-                pairingRequested = true; // flag eka — duplicate codes block wenawa
+                pairingRequested = true;
                 setTimeout(async () => {
                     try {
                         let code = await requestPairingWithRetry(sock, OWNER_NUMBER, 3);
@@ -154,14 +161,14 @@ async function connectToWhatsApp() {
                         console.log(`\n=================================\n🔑 PAIRING CODE: ${code}\n=================================\n`);
                     } catch (error) {
                         console.log("Pairing code error:", error?.message || error);
-                        pairingRequested = false; // fail una nam retry karanna
+                        pairingRequested = false;
                     }
                 }, 6000);
             }
 
             if (connection === 'close') {
                 const statusCode = lastDisconnect?.error?.output?.statusCode;
-                console.log(`සම්බ'extensive relationship Otto vetuna (Reason: ${statusCode})`);
+                console.log(`Connection closed (Reason: ${statusCode})`);
 
                 // 🔧 FIX: flags reset — reconnect unaama ALUTH pairing code ekak gannawa
                 isConnected = false;
@@ -175,10 +182,10 @@ async function connectToWhatsApp() {
                         fs.rmSync('auth_info_baileys', { recursive: true, force: true });
                     }
                 }
-                // 🔧 FIX: kisi karannek (515, 408, 428, 500...) hama close ekakma reconnect wenna
+                // 🔧 FIX: kisi reason ekakatama (515/408/428/500...) reconnect wenna
                 setTimeout(() => connectToWhatsApp(), 3000);
             } else if (connection === 'open') {
-                console.log(`✅ ${currentSettings.botName} successful connect una!`);
+                console.log(`✅ ${currentSettings.botName} connected successfully!`);
                 isConnected = true;
                 isConnecting = false;
                 pairingRequested = false;
@@ -208,30 +215,25 @@ async function connectToWhatsApp() {
             }
         });
 
-        // 🔧 FIX: eka message eke logic eka separate function ekakata — eka message eke delay/error ekak anith messages block wenne na
+        // 🔧 FIX: message handler eka separate function — late/delay messages walatath process wenna
         async function handleMessage(msg) {
             if (!msg || !msg.message) return;
 
-            const msgTimestamp = typeof msg.messageTimestamp === 'number' 
-                ? msg.messageTimestamp 
-                : msg.messageTimestamp?.low || 0;
-
-            if (msgTimestamp && msgTimestamp < botStartTime) return;
-
+            // 🔧 FIX: late-arriving messages process karanna — timestamp skip karanne na, dedup walin duplicate block wenna
             const msgId = msg.key.id;
             const msgKey = `${msg.key.remoteJid}_${msgId}`;
             if (processedMessages.has(msgKey)) return;
             processedMessages.add(msgKey);
-            setTimeout(() => processedMessages.delete(msgKey), 60000);
+            setTimeout(() => processedMessages.delete(msgKey), 10 * 60 * 1000); // 10 min dedup window
 
             const from = msg.key.remoteJid;
             const isGroup = from.endsWith('@g.us');
             const senderJid = msg.key.participant || msg.key.remoteJid || '';
             const senderNumber = senderJid.split('@')[0].split(':')[0];
-            // 🔧 FIX: normalized compare — group eke +94 form participant awoth match wenna
+            // 🔧 FIX: normalized owner compare — group + inbox dekama match wenna
             const isOwner = senderNumber === OWNER_NUMBER || msg.key.fromMe;
 
-            // 🔧 FIX: Auto React — await karanne NA (fire-and-forget): group message walata delay ekak athi unaath react instant wenna, handler block wenne na
+            // 🔧 FIX: Auto React — await karanne NA (fire-and-forget): delay ekak athi unaath instant react wenna, handler block wenne na
             if (isOwner && currentSettings.autoReactEnabled && currentSettings.ownerReactEmoji) {
                 sock.sendMessage(from, {
                     react: { text: currentSettings.ownerReactEmoji, key: msg.key }
@@ -250,7 +252,7 @@ async function connectToWhatsApp() {
 
             const currentState = userState.get(from);
 
-            // Settings Interactive Steps
+            // ===== Settings Interactive Steps =====
             if (currentState === 'AWAITING_SETTING_CHOICE' && textMessage === '1') {
                 userState.set(from, 'AWAITING_BOTNAME_INPUT');
                 return await sock.sendMessage(from, { text: `🤖 *CHANGE BOT NAME*\n\nCurrent Name: *${currentSettings.botName}*\n\nPlease reply with the new Bot Name:` }, { quoted: msg });
@@ -365,7 +367,6 @@ async function connectToWhatsApp() {
                 }
             }
 
-            // WORK MODE SETTINGS INTERACTIVE SELECTION
             if (currentState === 'AWAITING_SETTING_CHOICE' && textMessage === '7') {
                 userState.set(from, 'AWAITING_MODE_CHOICE');
                 const modeMenu = `🌐 *WORK MODE SETTINGS*\n\n` +
@@ -396,32 +397,29 @@ async function connectToWhatsApp() {
                 }
             }
 
-            // Check Command Prefix
+            // ===== Commands =====
             if (!textMessage.startsWith(currentSettings.currentPrefix)) return;
 
             const args = textMessage.slice(currentSettings.currentPrefix.length).trim().split(/ +/);
             const command = args.shift().toLowerCase();
 
-            // Work Mode Filter Check (Applies to Non-Owner) — groups + inbox dekama support
+            // Work Mode Filter (Non-Owner) — public mode: groups + inbox dekama work wenna
             if (!isOwner) {
                 if ((currentSettings.workMode === 'private' || currentSettings.workMode === 'inbox') && isGroup) return;
                 if (currentSettings.workMode === 'group' && !isGroup) return;
             }
 
-            // .mode Command Direct Option
             if (command === 'mode') {
                 if (!isOwner) return;
                 const newMode = args[0]?.toLowerCase();
                 if (!newMode || !['private', 'group', 'inbox', 'public'].includes(newMode)) {
                     return await sock.sendMessage(from, { text: `⚠️ *Usage:* ${currentSettings.currentPrefix}mode <private | group | inbox | public>\n\n*Current Mode:* ${currentSettings.workMode.toUpperCase()}` }, { quoted: msg });
                 }
-                
                 currentSettings.workMode = newMode;
                 saveSettings(currentSettings);
                 return await sock.sendMessage(from, { text: `✅ *Bot Work Mode Updated To:* ${newMode.toUpperCase()}` }, { quoted: msg });
             }
 
-            // .botname Command
             if (command === 'botname') {
                 if (!isOwner) return;
                 const newName = args.join(' ');
@@ -433,23 +431,19 @@ async function connectToWhatsApp() {
                 return await sock.sendMessage(from, { text: `✅ *Bot Name Changed Successfully To:* ${newName}` }, { quoted: msg });
             }
 
-            // .apply Command
             if (command === 'apply') {
                 if (!isOwner) return;
                 const token = args[0];
                 const repo = args[1];
-
                 if (!token || !repo) {
                     return await sock.sendMessage(from, { text: `⚠️ Usage: *${currentSettings.currentPrefix}apply <github_token> <repo_name>*` }, { quoted: msg });
                 }
-
                 currentSettings.githubToken = token;
                 currentSettings.githubRepo = repo;
                 saveSettings(currentSettings);
                 return await sock.sendMessage(from, { text: `✅ *GitHub Details Connected Successfully!*\n\n• *Token:* Saved 🟢\n• *Repo:* ${repo}` }, { quoted: msg });
             }
 
-            // .customreset Command
             if (command === 'customreset') {
                 if (!isOwner) return;
                 currentSettings = { ...defaultSettings };
@@ -458,11 +452,9 @@ async function connectToWhatsApp() {
                 return await sock.sendMessage(from, { text: `🔄 *All Settings Reset to Default Values Successfully!*` }, { quoted: msg });
             }
 
-            // .update Command
             if (command === 'update') {
                 if (!isOwner) return;
                 await sock.sendMessage(from, { text: `🔄 *Checking for updates and pulling from GitHub...*` }, { quoted: msg });
-
                 exec('git pull', async (error, stdout) => {
                     if (error) {
                         return await sock.sendMessage(from, { text: `❌ *Update Failed:* ${error.message}` }, { quoted: msg });
@@ -473,53 +465,43 @@ async function connectToWhatsApp() {
                 return;
             }
 
-            // .xhamster Downloader Command
             if (command === 'xhamster' || command === 'xh') {
                 const videoUrl = args[0];
                 if (!videoUrl || (!videoUrl.includes('xhamster.com') && !videoUrl.includes('xhamster.desi'))) {
                     return await sock.sendMessage(from, { 
-                        text: `⚠️ *අ оюн unghu Link ekaki!*\n\nUsage:\n\`${currentSettings.currentPrefix}xhamster <xhamster_video_url>\`` 
+                        text: `⚠️ *Invalid Link!*\n\nUsage:\n\`${currentSettings.currentPrefix}xhamster <xhamster_video_url>\`` 
                     }, { quoted: msg });
                 }
 
-                await sock.sendMessage(from, { text: `⏳ *Video eka Process wemin pavee... madaK wait karanna.*` }, { quoted: msg });
+                await sock.sendMessage(from, { text: `⏳ *Downloading video... please wait.*` }, { quoted: msg });
 
                 const tempFileName = `temp_xh_${Date.now()}.mp4`;
                 const outputPath = path.join(__dirname, tempFileName);
-
-                // Max 720p resolution limit to prevent WhatsApp file size rejection
                 const execCommand = `yt-dlp -f "bestvideo[height<=720]+bestaudio/best[height<=720]" --no-playlist -o "${outputPath}" "${videoUrl}"`;
 
                 exec(execCommand, async (error, stdout, stderr) => {
                     if (error) {
-                        console.error("XHamster Download Error:", error.message);
+                        console.error("Download Error:", error.message);
                         return await sock.sendMessage(from, { 
-                            text: `❌ *Video eka download kirima asarthaka viya!*\n\nHetuva: Link eka waradi viya haka, næthahot video eke file size eka WhatsApp limit eata wada wishala.` 
+                            text: `❌ *Download failed!* Link eka waradi viya haka, næthahot file size eka WhatsApp limit eata wada wishala.` 
                         }, { quoted: msg });
                     }
-
                     try {
                         if (fs.existsSync(outputPath)) {
                             const stats = fs.statSync(outputPath);
                             const fileSizeInMB = stats.size / (1024 * 1024);
-
-                            // Check WhatsApp 100MB File Size Limit
                             if (fileSizeInMB > 100) {
                                 fs.unlinkSync(outputPath);
                                 return await sock.sendMessage(from, { 
-                                    text: `⚠️ *Video eke file size eka ${fileSizeInMB.toFixed(1)}MB kumak.* WhatsApp mulaka yaviya haka maximum 100MB video pamanak pamani.` 
+                                    text: `⚠️ *File size eka ${fileSizeInMB.toFixed(1)}MB.* WhatsApp max limit eka 100MB pamani.` 
                                 }, { quoted: msg });
                             }
-
                             const videoBuffer = fs.readFileSync(outputPath);
-
                             await sock.sendMessage(from, { 
                                 video: videoBuffer, 
                                 caption: `🎬 *XHamster Video Downloader*\n\n_Powered by ${currentSettings.botName}_`,
                                 mimetype: 'video/mp4'
                             }, { quoted: msg });
-
-                            // Clean up temp file
                             fs.unlinkSync(outputPath);
                         } else {
                             await sock.sendMessage(from, { text: `❌ Video file eka soyaganna nethi viya.` }, { quoted: msg });
@@ -533,7 +515,6 @@ async function connectToWhatsApp() {
                 return;
             }
 
-            // Menu Command
             if (command === 'menu' || command === 'help') {
                 const menuText = `✨ *${currentSettings.botName} MAIN MENU* ✨\n\n` +
                                  `🤖 *Bot Name:* ${currentSettings.botName}\n` +
@@ -557,11 +538,9 @@ async function connectToWhatsApp() {
                                  `│ ⚙️ *${currentSettings.currentPrefix}customreset* - Reset Settings\n` +
                                  `└──────────────\n\n` +
                                  `_POWERED BY ${currentSettings.botName}_`;
-
                 return await sock.sendMessage(from, { text: menuText }, { quoted: msg });
             }
 
-            // Ping Command
             if (command === 'ping') {
                 const start = Date.now();
                 await sock.sendMessage(from, { text: 'Testing speed...' }, { quoted: msg });
@@ -569,7 +548,6 @@ async function connectToWhatsApp() {
                 return await sock.sendMessage(from, { text: `🏓 *Pong!*\nSpeed: *${end - start}ms*\n\n_${currentSettings.botName}_` }, { quoted: msg });
             }
 
-            // Setting Command
             if (command === 'setting' || command === 'settings') {
                 userState.set(from, 'AWAITING_SETTING_CHOICE');
                 const settingsText = `⚙️ *${currentSettings.botName} SETTINGS*\n\n` +
@@ -590,12 +568,10 @@ async function connectToWhatsApp() {
                 return await sock.sendMessage(from, { text: settingsText }, { quoted: msg });
             }
 
-            // View Once Command (.vv2)
             if (command === 'vv2' || command === 'vv') {
                 if (!currentSettings.autoViewOnce) {
                     return await sock.sendMessage(from, { text: `⚠️ View Once Feature is OFF!` }, { quoted: msg });
                 }
-
                 const quotedMsg = msg.message.extendedTextMessage?.contextInfo?.quotedMessage;
                 if (!quotedMsg) return await sock.sendMessage(from, { text: `⚠️ Reply to a view once media!` }, { quoted: msg });
 
@@ -611,14 +587,12 @@ async function connectToWhatsApp() {
                     const stream = await downloadContentFromMessage(imageMsg, 'image');
                     let buffer = Buffer.from([]);
                     for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-
                     await sock.sendMessage(botOwnerJid, { image: buffer, caption: `👁️ *VIEW ONCE DOWNLOADED*` });
                     return await sock.sendMessage(from, { text: `✅ Photo sent to Inbox!` }, { quoted: msg });
                 } else if (videoMsg) {
                     const stream = await downloadContentFromMessage(videoMsg, 'video');
                     let buffer = Buffer.from([]);
                     for await (const chunk of stream) buffer = Buffer.concat([buffer, chunk]);
-
                     await sock.sendMessage(botOwnerJid, { video: buffer, caption: `👁️ *VIEW ONCE DOWNLOADED*` });
                     return await sock.sendMessage(from, { text: `✅ Video sent to Inbox!` }, { quoted: msg });
                 }
@@ -626,14 +600,11 @@ async function connectToWhatsApp() {
             }
         }
 
-        // 🔧 FIX: batch eke siyalu messages process karanna — eka message eke delay ekak anith walata block wenne na
+        // 🔧 FIX: batch eke siyalu messages queue karanna — order maintain wenna, block wenne na
         sock.ev.on('messages.upsert', ({ messages, type }) => {
             if (type !== 'notify') return;
             for (const msg of messages) {
-                // 🔧 FIX: fire-and-forget — eka message eke error ekak anith messages walata影響 wenne na
-                handleMessage(msg).catch((err) => {
-                    console.error("Message Processing Error:", err?.message || err);
-                });
+                enqueueMessage(() => handleMessage(msg));
             }
         });
 
@@ -645,7 +616,7 @@ async function connectToWhatsApp() {
     }
 }
 
-// 🔧 FIX: WATCHDOG — bot eka kisi karannek OFF unaath 30s walata auto reconnect wenna
+// 🔧 FIX: WATCHDOG — kisi karannek OFF unaath 30s walata auto reconnect wenna
 setInterval(() => {
     if (!isConnected && !isConnecting) {
         console.log('🔁 Watchdog: connection closed — reconnecting...');
@@ -653,7 +624,7 @@ setInterval(() => {
     }
 }, 30000);
 
-// 🔧 FIX: PRESENCE KEEPER — 60s walata online presence maintain karanna (bot "offline" wenna denne na)
+// 🔧 FIX: PRESENCE KEEPER — 60s walata presence maintain karanna (bot "offline" wenna denne na)
 setInterval(async () => {
     if (isConnected && currentSock) {
         try {
