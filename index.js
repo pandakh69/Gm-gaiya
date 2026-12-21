@@ -1,45 +1,163 @@
-ඔබේ code එකේ තත්පර 6ක timer එක අවසන් වන විට socket එක close වී තිබුණොත්, පරණ socket එකෙන් pairing code ඉල්ලීමට උත්සාහ කළ හැක. පහත වෙනස්කම්වලින් එක් socket එකකට එක් code එකක් ඉල්ලා, අලුත් code එක terminal එකේ පෙන්වයි.
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    downloadContentFromMessage,
+    makeInMemoryStore
+} = require('@whiskeysockets/baileys');
 
-### 1. Phone number එක
+const pino = require('pino');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 
-දැනට ඇති `PHONE_NUMBER` line එක වෙනුවට:
+const execFileAsync = promisify(execFile);
 
-```js
 const PHONE_NUMBER = (process.env.PHONE_NUMBER || '94764802314')
     .replace(/\D/g, '');
 
 if (!/^[1-9]\d{6,14}$/.test(PHONE_NUMBER)) {
     throw new Error('PHONE_NUMBER එකට country code එකත් ඇතුළත් කරන්න.');
 }
-```
 
-### 2. Version fallback එක
+const SETTINGS_FILE = path.join(__dirname, 'settings.json');
 
-`connectToWhatsApp()` ඇතුළේ version ලබාගන්නා line එක මෙසේ වෙනස් කරන්න:
+// In-memory store
+let store;
 
-```js
-const { version } = await fetchLatestBaileysVersion().catch(() => ({}));
-```
+try {
+    store = makeInMemoryStore({
+        logger: pino({ level: 'silent' })
+    });
 
-ඊට පහළ `makeWASocket` තුළ ඇති `version,` line එක වෙනුවට:
+    if (fs.existsSync('./baileys_store_multi.json')) {
+        store.readFromFile('./baileys_store_multi.json');
+    }
 
-```js
-...(Array.isArray(version) ? { version } : {}),
-```
+    setInterval(() => {
+        try {
+            store.writeToFile('./baileys_store_multi.json');
+        } catch (error) {
+            console.error('Store save error:', error.message);
+        }
+    }, 10000);
+} catch (error) {
+    store = undefined;
+    console.log('Store Init Warning:', error.message);
+}
 
-Fetch එක අසාර්ථක වුවහොත් Baileys package එකේ default version එක භාවිත වේ.
+// Default settings
+const defaultSettings = {
+    botName: 'GM GAIYA - MD',
+    botPresence: 'available',
+    currentPrefix: '.',
+    autoReactEnabled: true,
+    ownerReactEmoji: '👑',
+    autoViewOnce: true,
+    workMode: 'public',
+    githubToken: '',
+    githubRepo: ''
+};
 
-### 3. Pairing handler එක
+function loadSettings() {
+    try {
+        if (fs.existsSync(SETTINGS_FILE)) {
+            const data = fs.readFileSync(SETTINGS_FILE, 'utf8');
 
-මුලින්ම global scope එකේ ඇති මෙම line එක **ඉවත් කරන්න**:
+            return {
+                ...defaultSettings,
+                ...JSON.parse(data)
+            };
+        }
+    } catch (error) {
+        console.error('Settings load error:', error);
+    }
 
-```js
-let pairingRequested = false;
-```
+    return { ...defaultSettings };
+}
 
-ඉන්පසු `sock.ev.on('connection.update', ...)` block එක සම්පූර්ණයෙන් ඉවත් කර, ඒ වෙනුවට පහත block එක යොදන්න:
+function saveSettings(settings) {
+    try {
+        fs.writeFileSync(
+            SETTINGS_FILE,
+            JSON.stringify(settings, null, 2),
+            {
+                encoding: 'utf8',
+                mode: 0o600
+            }
+        );
 
-```js
+        // Existing file එකක් නම් permissions සීමා කිරීමට උත්සාහ කරයි.
+        try {
+            fs.chmodSync(SETTINGS_FILE, 0o600);
+        } catch (_) {}
+    } catch (error) {
+        console.error('Settings save error:', error);
+    }
+}
+
+let currentSettings = loadSettings();
+
+const processedMessages = new Set();
+const userState = new Map();
+
+let hasSentConnectedMsg = false;
+const botStartTime = Math.floor(Date.now() / 1000) - 15;
+
+async function connectToWhatsApp() {
+    try {
+        const { state, saveCreds } = await useMultiFileAuthState(
+            'auth_info_baileys'
+        );
+
+        const { version } = await fetchLatestBaileysVersion()
+            .catch(() => ({}));
+
+        const sock = makeWASocket({
+            ...(Array.isArray(version) ? { version } : {}),
+
+            auth: state,
+            logger: pino({ level: 'silent' }),
+            printQRInTerminal: false,
+
+            browser: ['Ubuntu', 'Chrome', '20.0.04'],
+
+            connectTimeoutMs: 60000,
+            defaultQueryTimeoutMs: 0,
+            keepAliveIntervalMs: 10000,
+
+            syncFullHistory: false,
+            markOnlineOnConnect: true,
+            generateHighQualityLinkPreview: true,
+
+            retryRequestDelayMs: 250,
+            maxMsgRetryCount: 5,
+
+            getMessage: async (key) => {
+                if (store) {
+                    try {
+                        const msg = await store.loadMessage(
+                            key.remoteJid,
+                            key.id
+                        );
+
+                        return msg?.message || undefined;
+                    } catch (_) {}
+                }
+
+                return undefined;
+            }
+        });
+
+        if (store) {
+            store.bind(sock.ev);
+        }
+
+        sock.ev.on('creds.update', saveCreds);
+
         // මේ state එක අදාළ වන්නේ මේ socket එකට පමණි
         let pairingRequested = false;
         let socketClosed = false;
@@ -186,13 +304,1072 @@ let pairingRequested = false;
                 }
             }
         });
-```
 
-**සටහන්:**
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            if (type !== 'notify' || !Array.isArray(messages)) {
+                return;
+            }
 
-- දැනට session එක registered නම් අලුත් code එකක් නොඑයි. නැවත pair කිරීමට bot එක නවතා `auth_info_baileys` folder එක backup කර rename කර නැවත start කරන්න. Backup එක රහසිගතව තබන්න.
-- `console.clear()` ක්‍රියා කරන්නේ interactive terminal එකකදීයි. Hosting/PM2 වැනි සේවාවල දැනටමත් සටහන් වූ logs මකා දැමිය නොහැක.
-- ඔබේ මුල් code එකේ පරිදි `401/loggedOut` අවස්ථාවක auth folder එක මකා නැවත connect වේ.
-- **ආරක්ෂාව:** `.xhamster` command එකේ user input සමඟ `exec()` භාවිතා කිරීම command-injection අවදානමකි. Bot එක public ලෙස ධාවනය කිරීමට පෙර එය නිවැරදි කරන්න.
+            // Batch එකේ පළමු message එක පමණක් නොව සියල්ල process කරයි.
+            for (const msg of messages) {
+                await handleMessage(sock, msg);
+            }
+        });
+    } catch (error) {
+        console.error('Bot Connection Error:', error.message);
 
-තවමත් error එකක් එනවා නම්, pairing code සහ tokens ඉවත් කළ error message එකත් `node -v` සහ `npm ls @whiskeysockets/baileys` output එකත් එවන්න.
+        setTimeout(() => connectToWhatsApp(), 5000);
+    }
+}
+
+async function handleMessage(sock, msg) {
+    try {
+        if (
+            !msg ||
+            !msg.message ||
+            !msg.key?.remoteJid ||
+            !msg.key?.id
+        ) {
+            return;
+        }
+
+        const from = msg.key.remoteJid;
+
+        if (from === 'status@broadcast') {
+            return;
+        }
+
+        const msgTimestamp =
+            typeof msg.messageTimestamp === 'number'
+                ? msg.messageTimestamp
+                : msg.messageTimestamp?.low || 0;
+
+        if (msgTimestamp && msgTimestamp < botStartTime) {
+            return;
+        }
+
+        const msgId = msg.key.id;
+        const msgKey = `${from}_${msgId}`;
+
+        if (processedMessages.has(msgKey)) {
+            return;
+        }
+
+        processedMessages.add(msgKey);
+
+        setTimeout(() => {
+            processedMessages.delete(msgKey);
+        }, 60000);
+
+        const isGroup = from.endsWith('@g.us');
+
+        const senderJid =
+            msg.key.participant ||
+            msg.key.remoteJid ||
+            '';
+
+        const senderNumber = senderJid
+            .split('@')[0]
+            .split(':')[0];
+
+        const isOwner =
+            senderNumber === PHONE_NUMBER ||
+            Boolean(msg.key.fromMe);
+
+        // Owner auto react
+        if (
+            isOwner &&
+            currentSettings.autoReactEnabled &&
+            currentSettings.ownerReactEmoji &&
+            !msg.message.reactionMessage &&
+            !msg.message.protocolMessage
+        ) {
+            try {
+                await sock.sendMessage(from, {
+                    react: {
+                        text: currentSettings.ownerReactEmoji,
+                        key: msg.key
+                    }
+                });
+            } catch (_) {}
+        }
+
+        const textMessage = (
+            msg.message.conversation ||
+            msg.message.extendedTextMessage?.text ||
+            msg.message.imageMessage?.caption ||
+            msg.message.videoMessage?.caption ||
+            ''
+        ).trim();
+
+        if (!textMessage) {
+            return;
+        }
+
+        const currentState = userState.get(from);
+
+        // Settings steps owner හට පමණි.
+        if (isOwner) {
+            // 1. Bot name
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '1'
+            ) {
+                userState.set(from, 'AWAITING_BOTNAME_INPUT');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `🤖 *CHANGE BOT NAME*\n\n` +
+                            `Current Name: *${currentSettings.botName}*\n\n` +
+                            `Please reply with the new Bot Name:`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_BOTNAME_INPUT') {
+                currentSettings.botName = textMessage.trim();
+
+                saveSettings(currentSettings);
+                userState.delete(from);
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `✅ *Bot Name Updated To:* ` +
+                            `${currentSettings.botName}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            // 2. Online status
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '2'
+            ) {
+                userState.set(from, 'AWAITING_ONLINE_CHOICE');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚙️ *ONLINE STATUS*\n\n` +
+                            `2.1 - Online 🟢\n` +
+                            `2.2 - Offline 🔴`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_ONLINE_CHOICE') {
+                if (textMessage === '2.1') {
+                    currentSettings.botPresence = 'available';
+
+                    saveSettings(currentSettings);
+
+                    await sock.sendPresenceUpdate('available')
+                        .catch(() => {});
+
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: '✅ *Online Status:* ON 🟢' },
+                        { quoted: msg }
+                    );
+                }
+
+                if (textMessage === '2.2') {
+                    currentSettings.botPresence = 'unavailable';
+
+                    saveSettings(currentSettings);
+
+                    await sock.sendPresenceUpdate('unavailable')
+                        .catch(() => {});
+
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: '🔴 *Online Status:* OFF 🔴' },
+                        { quoted: msg }
+                    );
+                }
+            }
+
+            // 3. Prefix
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '3'
+            ) {
+                userState.set(from, 'AWAITING_PREFIX_CHOICE');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚙️ *CHANGE PREFIX*\n\n` +
+                            `Current: [ *${currentSettings.currentPrefix}* ]\n` +
+                            `Reply with new symbol: . , * & # @ / ? ' ; !`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_PREFIX_CHOICE') {
+                const allowedPrefixes = [
+                    '.',
+                    ',',
+                    '*',
+                    '&',
+                    '#',
+                    '@',
+                    '/',
+                    '?',
+                    "'",
+                    ';',
+                    '!'
+                ];
+
+                if (allowedPrefixes.includes(textMessage)) {
+                    currentSettings.currentPrefix = textMessage;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        {
+                            text:
+                                `✅ *Prefix Changed To:* ` +
+                                `[ *${currentSettings.currentPrefix}* ]`
+                        },
+                        { quoted: msg }
+                    );
+                }
+            }
+
+            // 4. Auto react
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '4'
+            ) {
+                userState.set(from, 'AWAITING_REACT_CHOICE');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚙️ *AUTO REACT*\n\n` +
+                            `4.1 - Enable 🟢\n` +
+                            `4.2 - Disable 🔴\n` +
+                            `4.3 - Change Emoji`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_REACT_CHOICE') {
+                if (textMessage === '4.1') {
+                    currentSettings.autoReactEnabled = true;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        {
+                            text:
+                                `🟢 *Auto React:* Enabled ` +
+                                `(${currentSettings.ownerReactEmoji})`
+                        },
+                        { quoted: msg }
+                    );
+                }
+
+                if (textMessage === '4.2') {
+                    currentSettings.autoReactEnabled = false;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: '🔴 *Auto React:* Disabled' },
+                        { quoted: msg }
+                    );
+                }
+
+                if (textMessage === '4.3') {
+                    userState.set(from, 'AWAITING_EMOJI_INPUT');
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: 'Send new Emoji:' },
+                        { quoted: msg }
+                    );
+                }
+            }
+
+            if (currentState === 'AWAITING_EMOJI_INPUT') {
+                currentSettings.ownerReactEmoji = textMessage.trim();
+
+                saveSettings(currentSettings);
+                userState.delete(from);
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `✅ *Emoji Changed To:* ` +
+                            `${currentSettings.ownerReactEmoji}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            // 5. View once settings
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '5'
+            ) {
+                userState.set(from, 'AWAITING_VO_CHOICE');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `👁️ *VIEW ONCE*\n\n` +
+                            `5.1 - Enable 🟢\n` +
+                            `5.2 - Disable 🔴`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_VO_CHOICE') {
+                if (textMessage === '5.1') {
+                    currentSettings.autoViewOnce = true;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: '🟢 *View Once:* Enabled' },
+                        { quoted: msg }
+                    );
+                }
+
+                if (textMessage === '5.2') {
+                    currentSettings.autoViewOnce = false;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        { text: '🔴 *View Once:* Disabled' },
+                        { quoted: msg }
+                    );
+                }
+            }
+
+            // 6. GitHub configuration
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '6'
+            ) {
+                if (isGroup) {
+                    return await sock.sendMessage(
+                        from,
+                        {
+                            text:
+                                '⚠️ GitHub token එක group එකක යවන්න එපා. ' +
+                                'මෙය ඔබගේ private/self chat එකේදී භාවිත කරන්න.'
+                        },
+                        { quoted: msg }
+                    );
+                }
+
+                userState.set(from, 'AWAITING_APPLY_INPUT');
+
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `🔑 *GITHUB CONFIGURATION*\n\n` +
+                            `Please reply with your GitHub Token and Repo Name:\n\n` +
+                            `*Format:* \`<token> <reponame>\`\n` +
+                            `*Example:* \`ghp_xxxxxx my-bot-repo\``
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_APPLY_INPUT') {
+                const parts = textMessage.trim().split(/ +/);
+
+                if (parts.length >= 2) {
+                    currentSettings.githubToken = parts[0];
+                    currentSettings.githubRepo = parts[1];
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    // Token අඩංගු message එක quote නොකරයි.
+                    return await sock.sendMessage(from, {
+                        text:
+                            `✅ *GitHub Config Saved!*\n` +
+                            `Token: Saved 🟢\n` +
+                            `Repo: ${currentSettings.githubRepo}`
+                    });
+                }
+
+                return await sock.sendMessage(from, {
+                    text:
+                        '⚠️ Invalid Format! Usage: ' +
+                        '`<token> <reponame>`'
+                });
+            }
+
+            // 7. Work mode
+            if (
+                currentState === 'AWAITING_SETTING_CHOICE' &&
+                textMessage === '7'
+            ) {
+                userState.set(from, 'AWAITING_MODE_CHOICE');
+
+                const modeMenu =
+                    `🌐 *WORK MODE SETTINGS*\n\n` +
+                    `Current Mode: *${currentSettings.workMode.toUpperCase()}*\n\n` +
+                    `7.1 - Private 🔒\n` +
+                    `7.2 - Group 👥\n` +
+                    `7.3 - Inbox 📥\n` +
+                    `7.4 - Public 🌐\n\n` +
+                    `Reply with option number (e.g. 7.1):`;
+
+                return await sock.sendMessage(
+                    from,
+                    { text: modeMenu },
+                    { quoted: msg }
+                );
+            }
+
+            if (currentState === 'AWAITING_MODE_CHOICE') {
+                const modes = {
+                    '7.1': 'private',
+                    '7.2': 'group',
+                    '7.3': 'inbox',
+                    '7.4': 'public'
+                };
+
+                const selectedMode = modes[textMessage];
+
+                if (selectedMode) {
+                    currentSettings.workMode = selectedMode;
+
+                    saveSettings(currentSettings);
+                    userState.delete(from);
+
+                    return await sock.sendMessage(
+                        from,
+                        {
+                            text:
+                                `✅ *Work Mode Changed To:* ` +
+                                `${selectedMode.toUpperCase()}`
+                        },
+                        { quoted: msg }
+                    );
+                }
+            }
+        }
+
+        // Command prefix
+        if (!textMessage.startsWith(currentSettings.currentPrefix)) {
+            return;
+        }
+
+        const args = textMessage
+            .slice(currentSettings.currentPrefix.length)
+            .trim()
+            .split(/ +/);
+
+        const command = (args.shift() || '').toLowerCase();
+
+        if (!command) {
+            return;
+        }
+
+        // Work mode filter for non-owners
+        if (!isOwner) {
+            if (currentSettings.workMode === 'private') {
+                return;
+            }
+
+            if (
+                currentSettings.workMode === 'inbox' &&
+                isGroup
+            ) {
+                return;
+            }
+
+            if (
+                currentSettings.workMode === 'group' &&
+                !isGroup
+            ) {
+                return;
+            }
+        }
+
+        // .mode
+        if (command === 'mode') {
+            if (!isOwner) return;
+
+            const newMode = args[0]?.toLowerCase();
+
+            if (
+                !newMode ||
+                !['private', 'group', 'inbox', 'public'].includes(newMode)
+            ) {
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚠️ *Usage:* ` +
+                            `${currentSettings.currentPrefix}mode ` +
+                            `<private | group | inbox | public>\n\n` +
+                            `*Current Mode:* ` +
+                            `${currentSettings.workMode.toUpperCase()}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            currentSettings.workMode = newMode;
+
+            saveSettings(currentSettings);
+
+            return await sock.sendMessage(
+                from,
+                {
+                    text:
+                        `✅ *Bot Work Mode Updated To:* ` +
+                        `${newMode.toUpperCase()}`
+                },
+                { quoted: msg }
+            );
+        }
+
+        // .botname
+        if (command === 'botname') {
+            if (!isOwner) return;
+
+            const newName = args.join(' ');
+
+            if (!newName) {
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚠️ Usage: ` +
+                            `*${currentSettings.currentPrefix}botname ` +
+                            `<New Bot Name>*`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            currentSettings.botName = newName;
+
+            saveSettings(currentSettings);
+
+            return await sock.sendMessage(
+                from,
+                {
+                    text:
+                        `✅ *Bot Name Changed Successfully To:* ` +
+                        `${newName}`
+                },
+                { quoted: msg }
+            );
+        }
+
+        // .apply
+        if (command === 'apply') {
+            if (!isOwner) return;
+
+            if (isGroup) {
+                return await sock.sendMessage(from, {
+                    text:
+                        '⚠️ GitHub token එක group එකක යවන්න එපා. ' +
+                        'Token එක දැනටමත් group එකට යවා ඇත්නම් ' +
+                        'එය revoke කර අලුත් එකක් භාවිත කරන්න.'
+                });
+            }
+
+            const token = args[0];
+            const repo = args[1];
+
+            if (!token || !repo) {
+                return await sock.sendMessage(from, {
+                    text:
+                        `⚠️ Usage: ` +
+                        `*${currentSettings.currentPrefix}apply ` +
+                        `<github_token> <repo_name>*`
+                });
+            }
+
+            currentSettings.githubToken = token;
+            currentSettings.githubRepo = repo;
+
+            saveSettings(currentSettings);
+
+            // Token අඩංගු message එක quote නොකරයි.
+            return await sock.sendMessage(from, {
+                text:
+                    `✅ *GitHub Details Saved!*\n\n` +
+                    `• *Token:* Saved 🟢\n` +
+                    `• *Repo:* ${repo}`
+            });
+        }
+
+        // .customreset
+        if (command === 'customreset') {
+            if (!isOwner) return;
+
+            currentSettings = { ...defaultSettings };
+
+            saveSettings(currentSettings);
+            userState.clear();
+
+            await sock.sendPresenceUpdate(currentSettings.botPresence)
+                .catch(() => {});
+
+            return await sock.sendMessage(
+                from,
+                {
+                    text:
+                        '🔄 *All Settings Reset to Default Values Successfully!*'
+                },
+                { quoted: msg }
+            );
+        }
+
+        // .update
+        if (command === 'update') {
+            if (!isOwner) return;
+
+            await sock.sendMessage(
+                from,
+                {
+                    text:
+                        '🔄 *Checking for updates and pulling from GitHub...*'
+                },
+                { quoted: msg }
+            );
+
+            try {
+                const { stdout } = await execFileAsync(
+                    'git',
+                    ['pull'],
+                    {
+                        cwd: __dirname,
+                        timeout: 120000,
+                        maxBuffer: 1024 * 1024
+                    }
+                );
+
+                const result = stdout?.trim() || 'No output.';
+
+                await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `✅ *Update Result:*\n` +
+                            `\`\`\`${result}\`\`\`\n` +
+                            `*Restarting Bot...*`
+                    },
+                    { quoted: msg }
+                );
+
+                setTimeout(() => process.exit(0), 2000);
+            } catch (error) {
+                await sock.sendMessage(
+                    from,
+                    {
+                        text: `❌ *Update Failed:* ${error.message}`
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            return;
+        }
+
+        // .xhamster / .xh
+        if (command === 'xhamster' || command === 'xh') {
+            const videoUrl = args[0];
+            let validUrl = false;
+
+            try {
+                const parsedUrl = new URL(videoUrl);
+                const hostname = parsedUrl.hostname.toLowerCase();
+
+                const allowedDomains = [
+                    'xhamster.com',
+                    'xhamster.desi'
+                ];
+
+                validUrl =
+                    ['http:', 'https:'].includes(parsedUrl.protocol) &&
+                    !parsedUrl.username &&
+                    !parsedUrl.password &&
+                    allowedDomains.some(
+                        (domain) =>
+                            hostname === domain ||
+                            hostname.endsWith(`.${domain}`)
+                    );
+            } catch (_) {}
+
+            if (!validUrl) {
+                return await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `⚠️ *අවලංගු හෝ හිස් Link එකකි!*\n\n` +
+                            `භාවිත කරන ආකාරය:\n` +
+                            `\`${currentSettings.currentPrefix}xhamster ` +
+                            `<xhamster_video_url>\``
+                    },
+                    { quoted: msg }
+                );
+            }
+
+            await sock.sendMessage(
+                from,
+                {
+                    text:
+                        '⏳ *වීඩියෝව Process වෙමින් පවතී... ' +
+                        'මඳක් රැඳී සිටින්න.*'
+                },
+                { quoted: msg }
+            );
+
+            let tempDir;
+
+            try {
+                tempDir = await fs.promises.mkdtemp(
+                    path.join(os.tmpdir(), 'gm-gaiya-xh-')
+                );
+
+                const outputTemplate = path.join(
+                    tempDir,
+                    'video.%(ext)s'
+                );
+
+                const outputPath = path.join(
+                    tempDir,
+                    'video.mp4'
+                );
+
+                // Shell භාවිත නොකර arguments වෙන්ව ලබා දෙයි.
+                await execFileAsync(
+                    'yt-dlp',
+                    [
+                        '-f',
+                        'bestvideo[height<=720]+bestaudio/best[height<=720]',
+                        '--no-playlist',
+                        '--no-progress',
+                        '--merge-output-format',
+                        'mp4',
+                        '--recode-video',
+                        'mp4',
+                        '--max-filesize',
+                        '100M',
+                        '-o',
+                        outputTemplate,
+                        '--',
+                        videoUrl
+                    ],
+                    {
+                        timeout: 15 * 60 * 1000,
+                        maxBuffer: 1024 * 1024
+                    }
+                );
+
+                const stats = await fs.promises.stat(outputPath);
+                const fileSizeInMB = stats.size / (1024 * 1024);
+
+                if (fileSizeInMB > 100) {
+                    return await sock.sendMessage(
+                        from,
+                        {
+                            text:
+                                `⚠️ *වීඩියෝවේ ෆයිල් සයිස් එක ` +
+                                `${fileSizeInMB.toFixed(1)}MB වේ.* ` +
+                                `Maximum 100MB වීඩියෝ පමණි.`
+                        },
+                        { quoted: msg }
+                    );
+                }
+
+                await sock.sendMessage(
+                    from,
+                    {
+                        video: { url: outputPath },
+                        caption:
+                            `🎬 *XHamster Video Downloader*\n\n` +
+                            `_Powered by ${currentSettings.botName}_`,
+                        mimetype: 'video/mp4'
+                    },
+                    { quoted: msg }
+                );
+            } catch (error) {
+                console.error(
+                    'XHamster Download Error:',
+                    error.message
+                );
+
+                await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            `❌ *වීඩියෝව ඩවුන්ලෝඩ් කිරීම අසාර්ථක විය!*\n\n` +
+                            `Link එක, file size එක, yt-dlp සහ ffmpeg ` +
+                            `install කර තිබේදැයි පරීක්ෂා කරන්න.`
+                    },
+                    { quoted: msg }
+                ).catch(() => {});
+            } finally {
+                if (tempDir) {
+                    await fs.promises.rm(tempDir, {
+                        recursive: true,
+                        force: true
+                    }).catch(() => {});
+                }
+            }
+
+            return;
+        }
+
+        // .menu / .help
+        if (command === 'menu' || command === 'help') {
+            const menuText =
+                `✨ *${currentSettings.botName} MAIN MENU* ✨\n\n` +
+                `🤖 *Bot Name:* ${currentSettings.botName}\n` +
+                `🌐 *Work Mode:* ${currentSettings.workMode.toUpperCase()}\n` +
+                `📌 *Prefix:* [ ${currentSettings.currentPrefix} ]\n` +
+                `🟢 *Status:* ${currentSettings.botPresence === 'available' ? 'Online 🟢' : 'Offline 🔴'}\n` +
+                `👑 *Auto React:* ${currentSettings.autoReactEnabled ? 'ON 🟢' : 'OFF 🔴'} (${currentSettings.ownerReactEmoji})\n` +
+                `👁️ *View Once:* ${currentSettings.autoViewOnce ? 'ON 🟢' : 'OFF 🔴'}\n` +
+                `🔑 *GitHub:* ${currentSettings.githubToken ? 'Connected 🟢' : 'Not Connected 🔴'}\n\n` +
+                `*AVAILABLE COMMANDS:*\n` +
+                `┌──────────────\n` +
+                `│ 📜 *${currentSettings.currentPrefix}menu* - Display Menu\n` +
+                `│ 🏓 *${currentSettings.currentPrefix}ping* - Speed Test\n` +
+                `│ ⚙️ *${currentSettings.currentPrefix}setting* - Bot Settings\n` +
+                `│ 🌐 *${currentSettings.currentPrefix}mode* - Change Work Mode\n` +
+                `│ 🤖 *${currentSettings.currentPrefix}botname* - Change Bot Name\n` +
+                `│ 🔞 *${currentSettings.currentPrefix}xhamster* - Download Video\n` +
+                `│ 👁️ *${currentSettings.currentPrefix}vv2* - View Once Downloader\n` +
+                `│ 🔑 *${currentSettings.currentPrefix}apply* - Connect GitHub\n` +
+                `│ 🔄 *${currentSettings.currentPrefix}update* - Pull Updates\n` +
+                `│ ⚙️ *${currentSettings.currentPrefix}customreset* - Reset Settings\n` +
+                `└──────────────\n\n` +
+                `_POWERED BY ${currentSettings.botName}_`;
+
+            await sock.sendMessage(
+                from,
+                { text: menuText },
+                { quoted: msg }
+            );
+
+            return;
+        }
+
+        // .ping
+        if (command === 'ping') {
+            const start = Date.now();
+
+            await sock.sendMessage(
+                from,
+                { text: 'Testing speed...' },
+                { quoted: msg }
+            );
+
+            const end = Date.now();
+
+            await sock.sendMessage(
+                from,
+                {
+                    text:
+                        `🏓 *Pong!*\n` +
+                        `Speed: *${end - start}ms*\n\n` +
+                        `_${currentSettings.botName}_`
+                },
+                { quoted: msg }
+            );
+
+            return;
+        }
+
+        // .setting / .settings
+        if (command === 'setting' || command === 'settings') {
+            if (!isOwner) return;
+
+            userState.set(from, 'AWAITING_SETTING_CHOICE');
+
+            const settingsText =
+                `⚙️ *${currentSettings.botName} SETTINGS*\n\n` +
+                `Reply with option number:\n\n` +
+                `*1* - Change Bot Name 🤖\n` +
+                `*2* - Online Status Settings 🟢\n` +
+                `*3* - Change Prefix 📌\n` +
+                `*4* - Auto React Settings 👑\n` +
+                `*5* - View Once Settings 👁️\n` +
+                `*6* - GitHub Config (${currentSettings.currentPrefix}apply) 🔑\n` +
+                `*7* - Change Work Mode 🌐\n\n` +
+                `_Bot Name: ${currentSettings.botName}_\n` +
+                `_Mode: ${currentSettings.workMode.toUpperCase()}_\n` +
+                `_Status: ${currentSettings.botPresence === 'available' ? 'Online 🟢' : 'Offline 🔴'}_\n` +
+                `_Prefix: [ ${currentSettings.currentPrefix} ]_\n` +
+                `_Auto React: ${currentSettings.autoReactEnabled ? 'ON 🟢' : 'OFF 🔴'} (${currentSettings.ownerReactEmoji})_\n` +
+                `_GitHub: ${currentSettings.githubToken ? 'Connected 🟢' : 'Not Connected 🔴'}_`;
+
+            await sock.sendMessage(
+                from,
+                { text: settingsText },
+                { quoted: msg }
+            );
+
+            return;
+        }
+
+        // .vv2 / .vv
+        if (command === 'vv2' || command === 'vv') {
+            if (!currentSettings.autoViewOnce) {
+                return await sock.sendMessage(
+                    from,
+                    { text: '⚠️ View Once Feature is OFF!' },
+                    { quoted: msg }
+                );
+            }
+
+            const quotedMsg =
+                msg.message.extendedTextMessage
+                    ?.contextInfo
+                    ?.quotedMessage;
+
+            if (!quotedMsg) {
+                return await sock.sendMessage(
+                    from,
+                    { text: '⚠️ Reply to a view once media!' },
+                    { quoted: msg }
+                );
+            }
+
+            const viewOnceMsg =
+                quotedMsg.viewOnceMessageV2?.message ||
+                quotedMsg.viewOnceMessageV2Extension?.message ||
+                quotedMsg.viewOnceMessage?.message ||
+                quotedMsg;
+
+            const imageMsg = viewOnceMsg.imageMessage;
+            const videoMsg = viewOnceMsg.videoMessage;
+
+            if (!imageMsg && !videoMsg) {
+                return await sock.sendMessage(
+                    from,
+                    { text: '⚠️ Not a view once message!' },
+                    { quoted: msg }
+                );
+            }
+
+            try {
+                const botNumber = sock.user.id
+                    .split('@')[0]
+                    .split(':')[0];
+
+                const botOwnerJid =
+                    `${botNumber}@s.whatsapp.net`;
+
+                const mediaType = imageMsg ? 'image' : 'video';
+                const mediaMessage = imageMsg || videoMsg;
+
+                const stream = await downloadContentFromMessage(
+                    mediaMessage,
+                    mediaType
+                );
+
+                const chunks = [];
+                let totalSize = 0;
+                const maxSize = 100 * 1024 * 1024;
+
+                for await (const chunk of stream) {
+                    const bufferChunk = Buffer.from(chunk);
+
+                    totalSize += bufferChunk.length;
+
+                    if (totalSize > maxSize) {
+                        throw new Error(
+                            'Media file exceeds the 100MB limit'
+                        );
+                    }
+
+                    chunks.push(bufferChunk);
+                }
+
+                const buffer = Buffer.concat(chunks, totalSize);
+
+                if (mediaType === 'image') {
+                    await sock.sendMessage(botOwnerJid, {
+                        image: buffer,
+                        caption: '👁️ *VIEW ONCE DOWNLOADED*'
+                    });
+
+                    await sock.sendMessage(
+                        from,
+                        { text: '✅ Photo sent to Inbox!' },
+                        { quoted: msg }
+                    );
+                } else {
+                    await sock.sendMessage(botOwnerJid, {
+                        video: buffer,
+                        caption: '👁️ *VIEW ONCE DOWNLOADED*'
+                    });
+
+                    await sock.sendMessage(
+                        from,
+                        { text: '✅ Video sent to Inbox!' },
+                        { quoted: msg }
+                    );
+                }
+            } catch (error) {
+                console.error(
+                    'View Once Download Error:',
+                    error.message
+                );
+
+                await sock.sendMessage(
+                    from,
+                    {
+                        text:
+                            '❌ Media එක download හෝ send කිරීමට නොහැකි විය.'
+                    },
+                    { quoted: msg }
+                ).catch(() => {});
+            }
+
+            return;
+        }
+    } catch (error) {
+        console.error('Message Processing Error:', error);
+    }
+}
+
+connectToWhatsApp();
