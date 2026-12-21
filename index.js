@@ -107,30 +107,102 @@ const userState = new Map();
 let hasSentConnectedMsg = false;
 const botStartTime = Math.floor(Date.now() / 1000) - 15;
 
+// Connection / reconnect state
+const BASE_RECONNECT_DELAY_MS = 3000;
+const MAX_RECONNECT_DELAY_MS = 60000;
+
+let reconnectDelayMs = BASE_RECONNECT_DELAY_MS;
+let reconnectTimer = null;
+let isConnecting = false;
+let activeSocket = null;
+let closeActiveSocket = null;
+let isShuttingDown = false;
+
+function scheduleReconnect() {
+    if (isShuttingDown || reconnectTimer) {
+        return;
+    }
+
+    const delay = reconnectDelayMs;
+
+    reconnectDelayMs = Math.min(
+        reconnectDelayMs * 2,
+        MAX_RECONNECT_DELAY_MS
+    );
+
+    console.log(
+        `🔄 තත්පර ${Math.ceil(delay / 1000)} කින් නැවත සම්බන්ධ වීමට උත්සාහ කරයි...`
+    );
+
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+
+        if (isShuttingDown || activeSocket) {
+            return;
+        }
+
+        if (isConnecting) {
+            scheduleReconnect();
+            return;
+        }
+
+        void connectToWhatsApp();
+    }, delay);
+}
+
+// Version ලබාගැනීම අසීමිතව නතර වී තිබීම වළක්වයි.
+async function getVersionWithTimeout() {
+    let timer;
+
+    try {
+        return await Promise.race([
+            fetchLatestBaileysVersion().catch(() => ({})),
+
+            new Promise((resolve) => {
+                timer = setTimeout(() => resolve({}), 10000);
+            })
+        ]);
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+}
+
 async function connectToWhatsApp() {
+    if (isShuttingDown || isConnecting || activeSocket) {
+        return;
+    }
+
+    isConnecting = true;
+    let sock;
+
     try {
         const { state, saveCreds } = await useMultiFileAuthState(
             'auth_info_baileys'
         );
 
-        const { version } = await fetchLatestBaileysVersion()
-            .catch(() => ({}));
+        const versionResult = await getVersionWithTimeout();
+        const { version } = versionResult || {};
 
-        const sock = makeWASocket({
+        if (isShuttingDown) {
+            return;
+        }
+
+        sock = makeWASocket({
             ...(Array.isArray(version) ? { version } : {}),
 
             auth: state,
             logger: pino({ level: 'silent' }),
             printQRInTerminal: false,
 
-            // Pairing සඳහා වලංගු browser profile එකක්
             browser:
                 typeof Browsers?.ubuntu === 'function'
                     ? Browsers.ubuntu('Chrome')
                     : ['Ubuntu', 'Chrome', '20.04.6'],
 
             connectTimeoutMs: 60000,
-            defaultQueryTimeoutMs: 0,
+            defaultQueryTimeoutMs: 60000,
             keepAliveIntervalMs: 10000,
 
             syncFullHistory: false,
@@ -156,14 +228,21 @@ async function connectToWhatsApp() {
             }
         });
 
+        activeSocket = sock;
+
         if (store) {
             store.bind(sock.ev);
         }
 
-        // Credentials writes එකිනෙක අවසන් වූ පසු සිදු කරයි.
+        // Credential writes එකින් එක අවසන් වන ලෙස save කරයි.
         let credsSaveQueue = Promise.resolve();
+        let acceptCredsUpdates = true;
 
         sock.ev.on('creds.update', () => {
+            if (!acceptCredsUpdates) {
+                return;
+            }
+
             credsSaveQueue = credsSaveQueue
                 .then(() => saveCreds())
                 .catch((error) => {
@@ -174,12 +253,27 @@ async function connectToWhatsApp() {
                 });
         });
 
-        // මෙම pairing state අදාළ වන්නේ මෙම socket එකට පමණි.
+        async function drainCredentials() {
+            while (true) {
+                const pending = credsSaveQueue;
+
+                await pending;
+
+                if (pending === credsSaveQueue) {
+                    acceptCredsUpdates = false;
+                    return;
+                }
+            }
+        }
+
+        // මෙම state අදාළ වන්නේ මෙම socket එකට පමණි.
         let pairingRequested = false;
         let pairingCodeDisplayed = false;
         let pairingRetryTimer = null;
+        let connectionWatchdog = null;
         let socketClosed = false;
         let socketOpened = false;
+        let socketClosePromise = null;
 
         function clearPairingRetry() {
             if (pairingRetryTimer) {
@@ -187,6 +281,105 @@ async function connectToWhatsApp() {
                 pairingRetryTimer = null;
             }
         }
+
+        function clearConnectionWatchdog() {
+            if (connectionWatchdog) {
+                clearTimeout(connectionWatchdog);
+                connectionWatchdog = null;
+            }
+        }
+
+        function handleSocketClose(lastDisconnect) {
+            if (socketClosePromise) {
+                return socketClosePromise;
+            }
+
+            socketClosed = true;
+
+            clearPairingRetry();
+            clearConnectionWatchdog();
+
+            socketClosePromise = (async () => {
+                try {
+                    if (
+                        pairingCodeDisplayed &&
+                        process.stdout.isTTY
+                    ) {
+                        console.clear();
+                    }
+
+                    const statusCode =
+                        lastDisconnect?.error?.output?.statusCode ??
+                        lastDisconnect?.error?.statusCode;
+
+                    console.log(
+                        `සම්බන්ධතාවය බිඳ වැටුණි (Reason: ${statusCode ?? 'unknown'})`
+                    );
+
+                    // අලුත් socket එකට පෙර pending saves අවසන් කරයි.
+                    await drainCredentials();
+
+                    if (
+                        statusCode === DisconnectReason.loggedOut ||
+                        statusCode === 401
+                    ) {
+                        console.log(
+                            '🔴 Session Expired. Clearing Auth...'
+                        );
+
+                        try {
+                            fs.rmSync('auth_info_baileys', {
+                                recursive: true,
+                                force: true
+                            });
+                        } catch (error) {
+                            console.error(
+                                'Auth cleanup error:',
+                                error.message
+                            );
+                        }
+                    }
+                } catch (error) {
+                    console.error(
+                        'Connection cleanup error:',
+                        error?.message || error
+                    );
+                } finally {
+                    acceptCredsUpdates = false;
+
+                    if (activeSocket === sock) {
+                        activeSocket = null;
+                        closeActiveSocket = null;
+                    }
+
+                    scheduleReconnect();
+                }
+            })();
+
+            return socketClosePromise;
+        }
+
+        function forceSocketClose(error) {
+            if (!socketClosed) {
+                try {
+                    sock.end(error);
+                } catch (endError) {
+                    console.error(
+                        'Socket close error:',
+                        endError?.message || endError
+                    );
+
+                    try {
+                        sock.ws?.close?.();
+                    } catch (_) {}
+                }
+            }
+
+            // end() මඟින් close event එක නොආවත් cleanup සිදු කරයි.
+            return handleSocketClose({ error });
+        }
+
+        closeActiveSocket = forceSocketClose;
 
         async function requestFreshPairingCode() {
             if (
@@ -201,10 +394,23 @@ async function connectToWhatsApp() {
             clearPairingRetry();
             pairingRequested = true;
 
+            let requestTimer;
+
             try {
-                // Custom code එකක් නොදෙන නිසා library එකෙන්
-                // අලුත් pairing code එකක් ලබා ගනී.
-                const code = await sock.requestPairingCode(PHONE_NUMBER);
+                const code = await Promise.race([
+                    sock.requestPairingCode(PHONE_NUMBER),
+
+                    new Promise((_, reject) => {
+                        requestTimer = setTimeout(() => {
+                            const error = new Error(
+                                'Pairing code request timed out'
+                            );
+
+                            error.code = 'PAIRING_TIMEOUT';
+                            reject(error);
+                        }, 30000);
+                    })
+                ]);
 
                 // Request එක අතරතුර socket එක close/open වී ඇත්නම්
                 // පරණ code එක පෙන්වන්නේ නැත.
@@ -245,77 +451,64 @@ async function connectToWhatsApp() {
                     return;
                 }
 
-                pairingRequested = false;
-
                 console.error(
                     'Pairing code error:',
                     error?.message || error
                 );
 
-                // QR event එක නැවත නොපැමිණියත් retry කරයි.
+                // Timeout වූ request එකට සමාන්තරව තවත් request එකක්
+                // නොයවා අලුත් socket එකකින් නැවත උත්සාහ කරයි.
+                if (error?.code === 'PAIRING_TIMEOUT') {
+                    void forceSocketClose(error);
+                    return;
+                }
+
+                pairingRequested = false;
+
                 pairingRetryTimer = setTimeout(() => {
                     pairingRetryTimer = null;
                     void requestFreshPairingCode();
                 }, 5000);
+            } finally {
+                if (requestTimer) {
+                    clearTimeout(requestTimer);
+                }
             }
         }
 
-        sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect, qr } = update;
+        async function onConnectionUpdate(update) {
+            const {
+                connection,
+                lastDisconnect,
+                qr
+            } = update || {};
 
             if (connection === 'close') {
-                if (socketClosed) return;
-
-                socketClosed = true;
-                clearPairingRetry();
-
-                if (pairingCodeDisplayed && process.stdout.isTTY) {
-                    console.clear();
-                }
-
-                const statusCode =
-                    lastDisconnect?.error?.output?.statusCode ??
-                    lastDisconnect?.error?.statusCode;
-
-                console.log(
-                    `සම්බන්ධතාවය බිඳ වැටුණි (Reason: ${statusCode ?? 'unknown'})`
-                );
-
-                // අලුත් connection එකට පෙර pending credential save
-                // අවසන් වීමට ඉඩ දෙයි.
-                await credsSaveQueue;
-
-                if (
-                    statusCode === DisconnectReason.loggedOut ||
-                    statusCode === 401
-                ) {
-                    console.log('🔴 Session Expired. Clearing Auth...');
-
-                    try {
-                        fs.rmSync('auth_info_baileys', {
-                            recursive: true,
-                            force: true
-                        });
-                    } catch (error) {
-                        console.error(
-                            'Auth cleanup error:',
-                            error.message
-                        );
-                        return;
-                    }
-                }
-
-                setTimeout(() => connectToWhatsApp(), 3000);
+                await handleSocketClose(lastDisconnect);
                 return;
             }
 
-            if (socketClosed) return;
+            if (socketClosed) {
+                return;
+            }
 
             if (connection === 'open') {
                 socketOpened = true;
-                clearPairingRetry();
 
-                if (pairingCodeDisplayed && process.stdout.isTTY) {
+                clearPairingRetry();
+                clearConnectionWatchdog();
+
+                reconnectDelayMs = BASE_RECONNECT_DELAY_MS;
+
+                if (reconnectTimer) {
+                    clearTimeout(reconnectTimer);
+                    reconnectTimer = null;
+                }
+
+                if (
+                    pairingCodeDisplayed &&
+                    process.stdout.isTTY
+                ) {
                     console.clear();
                 }
 
@@ -323,8 +516,9 @@ async function connectToWhatsApp() {
                     `✅ ${currentSettings.botName} සාර්ථකව සම්බන්ධ විය!`
                 );
 
-                await sock.sendPresenceUpdate(currentSettings.botPresence)
-                    .catch(() => {});
+                await sock.sendPresenceUpdate(
+                    currentSettings.botPresence
+                ).catch(() => {});
 
                 if (!hasSentConnectedMsg) {
                     hasSentConnectedMsg = true;
@@ -334,7 +528,8 @@ async function connectToWhatsApp() {
                             .split('@')[0]
                             .split(':')[0];
 
-                        const botJid = `${botNumber}@s.whatsapp.net`;
+                        const botJid =
+                            `${botNumber}@s.whatsapp.net`;
 
                         const connectedMessage =
                             `✅ *BOT CONNECTING SUCCESSFUL*\n\n` +
@@ -362,12 +557,41 @@ async function connectToWhatsApp() {
                 return;
             }
 
-            // QR event එක socket එක pairing සඳහා සූදානම් බව
-            // දන්වයි. QR එක terminal එකේ පෙන්වන්නේ නැත.
-            if (qr) {
+            // QR event එක ලැබුණු පසු අලුත් pairing code එක ඉල්ලයි.
+            // QR එක terminal එකේ පෙන්වන්නේ නැත.
+            if (qr && !state.creds.registered) {
+                clearConnectionWatchdog();
                 void requestFreshPairingCode();
             }
+        }
+
+        sock.ev.on('connection.update', (update) => {
+            void onConnectionUpdate(update).catch((error) => {
+                console.error(
+                    'Connection update error:',
+                    error?.message || error
+                );
+
+                if (!socketClosed) {
+                    void forceSocketClose(error);
+                }
+            });
         });
+
+        // Connection එක open/QR/close event එකක් නොදී
+        // සිරවී ඇත්නම් නැවත සම්බන්ධ කරයි.
+        connectionWatchdog = setTimeout(() => {
+            if (socketClosed || socketOpened) {
+                return;
+            }
+
+            const error = new Error(
+                'Connection setup timed out'
+            );
+
+            console.error(error.message);
+            void forceSocketClose(error);
+        }, 90000);
 
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
             if (type !== 'notify' || !Array.isArray(messages)) {
@@ -379,9 +603,32 @@ async function connectToWhatsApp() {
             }
         });
     } catch (error) {
-        console.error('Bot Connection Error:', error.message);
+        console.error(
+            'Bot Connection Error:',
+            error?.message || error
+        );
 
-        setTimeout(() => connectToWhatsApp(), 5000);
+        if (
+            sock &&
+            activeSocket === sock &&
+            closeActiveSocket
+        ) {
+            void closeActiveSocket(error);
+        } else {
+            if (sock) {
+                try {
+                    sock.end(error);
+                } catch (_) {}
+            }
+
+            if (activeSocket === sock) {
+                activeSocket = null;
+            }
+
+            scheduleReconnect();
+        }
+    } finally {
+        isConnecting = false;
     }
 }
 
@@ -1432,4 +1679,58 @@ async function handleMessage(sock, msg) {
     }
 }
 
-connectToWhatsApp();
+// Stop/restart signal එකකදී pending credentials save වීමට
+// කෙටි කාලයක් ලබා දෙයි.
+async function shutdown(signal) {
+    if (isShuttingDown) {
+        return;
+    }
+
+    isShuttingDown = true;
+
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    let timer;
+
+    try {
+        if (closeActiveSocket) {
+            await Promise.race([
+                closeActiveSocket(
+                    new Error(`Shutdown: ${signal}`)
+                ),
+
+                new Promise((resolve) => {
+                    timer = setTimeout(resolve, 5000);
+                })
+            ]);
+        }
+
+        if (store) {
+            store.writeToFile('./baileys_store_multi.json');
+        }
+    } catch (error) {
+        console.error(
+            'Shutdown error:',
+            error?.message || error
+        );
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+
+        process.exit(0);
+    }
+}
+
+process.once('SIGINT', () => {
+    void shutdown('SIGINT');
+});
+
+process.once('SIGTERM', () => {
+    void shutdown('SIGTERM');
+});
+
+void connectToWhatsApp();
