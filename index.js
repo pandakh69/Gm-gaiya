@@ -4,7 +4,8 @@ const {
     DisconnectReason,
     fetchLatestBaileysVersion,
     downloadContentFromMessage,
-    makeInMemoryStore
+    makeInMemoryStore,
+    Browsers
 } = require('@whiskeysockets/baileys');
 
 const pino = require('pino');
@@ -90,7 +91,6 @@ function saveSettings(settings) {
             }
         );
 
-        // Existing file එකක් නම් permissions සීමා කිරීමට උත්සාහ කරයි.
         try {
             fs.chmodSync(SETTINGS_FILE, 0o600);
         } catch (_) {}
@@ -123,7 +123,11 @@ async function connectToWhatsApp() {
             logger: pino({ level: 'silent' }),
             printQRInTerminal: false,
 
-            browser: ['Ubuntu', 'Chrome', '20.0.04'],
+            // Pairing සඳහා වලංගු browser profile එකක්
+            browser:
+                typeof Browsers?.ubuntu === 'function'
+                    ? Browsers.ubuntu('Chrome')
+                    : ['Ubuntu', 'Chrome', '20.04.6'],
 
             connectTimeoutMs: 60000,
             defaultQueryTimeoutMs: 0,
@@ -156,22 +160,116 @@ async function connectToWhatsApp() {
             store.bind(sock.ev);
         }
 
-        sock.ev.on('creds.update', saveCreds);
+        // Credentials writes එකිනෙක අවසන් වූ පසු සිදු කරයි.
+        let credsSaveQueue = Promise.resolve();
 
-        // මේ state එක අදාළ වන්නේ මේ socket එකට පමණි
+        sock.ev.on('creds.update', () => {
+            credsSaveQueue = credsSaveQueue
+                .then(() => saveCreds())
+                .catch((error) => {
+                    console.error(
+                        'Credentials save error:',
+                        error.message
+                    );
+                });
+        });
+
+        // මෙම pairing state අදාළ වන්නේ මෙම socket එකට පමණි.
         let pairingRequested = false;
+        let pairingCodeDisplayed = false;
+        let pairingRetryTimer = null;
         let socketClosed = false;
         let socketOpened = false;
+
+        function clearPairingRetry() {
+            if (pairingRetryTimer) {
+                clearTimeout(pairingRetryTimer);
+                pairingRetryTimer = null;
+            }
+        }
+
+        async function requestFreshPairingCode() {
+            if (
+                socketClosed ||
+                socketOpened ||
+                pairingRequested ||
+                state.creds.registered
+            ) {
+                return;
+            }
+
+            clearPairingRetry();
+            pairingRequested = true;
+
+            try {
+                // Custom code එකක් නොදෙන නිසා library එකෙන්
+                // අලුත් pairing code එකක් ලබා ගනී.
+                const code = await sock.requestPairingCode(PHONE_NUMBER);
+
+                // Request එක අතරතුර socket එක close/open වී ඇත්නම්
+                // පරණ code එක පෙන්වන්නේ නැත.
+                if (
+                    socketClosed ||
+                    socketOpened ||
+                    state.creds.registered
+                ) {
+                    return;
+                }
+
+                if (typeof code !== 'string' || !code.trim()) {
+                    throw new Error('Empty pairing code received');
+                }
+
+                const cleanCode = code.replace(/[\s-]/g, '');
+
+                if (!cleanCode) {
+                    throw new Error('Empty pairing code received');
+                }
+
+                const formattedCode = cleanCode
+                    .match(/.{1,4}/g)
+                    .join('-');
+
+                if (process.stdout.isTTY) {
+                    console.clear();
+                }
+
+                console.log(`🔑 PAIRING CODE: ${formattedCode}`);
+                pairingCodeDisplayed = true;
+            } catch (error) {
+                if (
+                    socketClosed ||
+                    socketOpened ||
+                    state.creds.registered
+                ) {
+                    return;
+                }
+
+                pairingRequested = false;
+
+                console.error(
+                    'Pairing code error:',
+                    error?.message || error
+                );
+
+                // QR event එක නැවත නොපැමිණියත් retry කරයි.
+                pairingRetryTimer = setTimeout(() => {
+                    pairingRetryTimer = null;
+                    void requestFreshPairingCode();
+                }, 5000);
+            }
+        }
 
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
             if (connection === 'close') {
                 if (socketClosed) return;
-                socketClosed = true;
 
-                // Pair නොවූ පරණ code එක terminal එකෙන් ඉවත් කරන්න
-                if (!socketOpened && pairingRequested && process.stdout.isTTY) {
+                socketClosed = true;
+                clearPairingRetry();
+
+                if (pairingCodeDisplayed && process.stdout.isTTY) {
                     console.clear();
                 }
 
@@ -182,6 +280,10 @@ async function connectToWhatsApp() {
                 console.log(
                     `සම්බන්ධතාවය බිඳ වැටුණි (Reason: ${statusCode ?? 'unknown'})`
                 );
+
+                // අලුත් connection එකට පෙර pending credential save
+                // අවසන් වීමට ඉඩ දෙයි.
+                await credsSaveQueue;
 
                 if (
                     statusCode === DisconnectReason.loggedOut ||
@@ -195,7 +297,10 @@ async function connectToWhatsApp() {
                             force: true
                         });
                     } catch (error) {
-                        console.error('Auth cleanup error:', error.message);
+                        console.error(
+                            'Auth cleanup error:',
+                            error.message
+                        );
                         return;
                     }
                 }
@@ -208,6 +313,11 @@ async function connectToWhatsApp() {
 
             if (connection === 'open') {
                 socketOpened = true;
+                clearPairingRetry();
+
+                if (pairingCodeDisplayed && process.stdout.isTTY) {
+                    console.clear();
+                }
 
                 console.log(
                     `✅ ${currentSettings.botName} සාර්ථකව සම්බන්ධ විය!`
@@ -252,56 +362,10 @@ async function connectToWhatsApp() {
                 return;
             }
 
-            // QR event එක ලැබුණු පසු එක් වරක් පමණක් code එක ඉල්ලන්න
-            if (
-                !qr ||
-                socketOpened ||
-                pairingRequested ||
-                sock.authState.creds.registered
-            ) {
-                return;
-            }
-
-            pairingRequested = true;
-
-            try {
-                const code = await sock.requestPairingCode(PHONE_NUMBER);
-
-                // ඉල්ලීම අතරතුර socket එක close/open වී ඇත්නම්
-                // පරණ code එක පෙන්වන්න එපා.
-                if (
-                    socketClosed ||
-                    socketOpened ||
-                    sock.authState.creds.registered
-                ) {
-                    return;
-                }
-
-                if (typeof code !== 'string' || !code.trim()) {
-                    throw new Error('Empty pairing code received');
-                }
-
-                const cleanCode = code.replace(/[\s-]/g, '');
-
-                if (!cleanCode) {
-                    throw new Error('Empty pairing code received');
-                }
-
-                const formattedCode = cleanCode.match(/.{1,4}/g).join('-');
-
-                if (process.stdout.isTTY) {
-                    console.clear();
-                }
-
-                console.log(`🔑 PAIRING CODE: ${formattedCode}`);
-            } catch (error) {
-                if (!socketClosed && !socketOpened) {
-                    pairingRequested = false;
-                    console.error(
-                        'Pairing code error:',
-                        error?.message || error
-                    );
-                }
+            // QR event එක socket එක pairing සඳහා සූදානම් බව
+            // දන්වයි. QR එක terminal එකේ පෙන්වන්නේ නැත.
+            if (qr) {
+                void requestFreshPairingCode();
             }
         });
 
@@ -310,7 +374,6 @@ async function connectToWhatsApp() {
                 return;
             }
 
-            // Batch එකේ පළමු message එක පමණක් නොව සියල්ල process කරයි.
             for (const msg of messages) {
                 await handleMessage(sock, msg);
             }
@@ -721,7 +784,6 @@ async function handleMessage(sock, msg) {
                     saveSettings(currentSettings);
                     userState.delete(from);
 
-                    // Token අඩංගු message එක quote නොකරයි.
                     return await sock.sendMessage(from, {
                         text:
                             `✅ *GitHub Config Saved!*\n` +
@@ -929,7 +991,6 @@ async function handleMessage(sock, msg) {
 
             saveSettings(currentSettings);
 
-            // Token අඩංගු message එක quote නොකරයි.
             return await sock.sendMessage(from, {
                 text:
                     `✅ *GitHub Details Saved!*\n\n` +
@@ -1077,7 +1138,6 @@ async function handleMessage(sock, msg) {
                     'video.mp4'
                 );
 
-                // Shell භාවිත නොකර arguments වෙන්ව ලබා දෙයි.
                 await execFileAsync(
                     'yt-dlp',
                     [
